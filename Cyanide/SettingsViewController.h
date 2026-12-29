@@ -47,6 +47,7 @@ typedef NS_ENUM(NSInteger, SettingsSection) {
     SectionParallax,
     SectionAirDrop,
     SectionLiquidGlass,
+    SectionHotspotTTL,
     SectionCount,
 };
 

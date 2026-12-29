@@ -44,6 +44,7 @@
 #import "tweaks/darksword_drag.h"
 #import "tweaks/darksword_ota.h"
 #import "tweaks/supervision.h"
+#import "tweaks/hotspot_ttl.h"
 #import "tweaks/darksword_layout.h"
 #import "tweaks/nano_registry.h"
 #import "tweaks/killallapps.h"
@@ -17095,6 +17096,15 @@ static NSUInteger settings_tab_index_for_title(UITabBarController *tab, NSString
     ];
 }
 
+- (NSArray<NSDictionary *> *)hotspotTTLRows
+{
+    return @[
+        @{ @"kind": @"button", @"title": @"Set TTL to 63",     @"action": @"hotspotttl-63" },
+        @{ @"kind": @"button", @"title": @"Restore TTL to 64", @"action": @"hotspotttl-64" },
+        @{ @"kind": @"button", @"title": @"Read Current TTL",  @"action": @"hotspotttl-read" },
+    ];
+}
+
 - (NSArray<NSDictionary *> *)nanoRegistryRows
 {
     return @[
@@ -17841,6 +17851,7 @@ static const NSInteger kPasscodePreviewRow = 1;
         case SectionSnowBoardLite: return self.snowboardLiteRows;
         case SectionPasscodeTheme: return self.passcodeThemeRows;
         case SectionSupervision: return self.supervisionRows;
+        case SectionHotspotTTL: return self.hotspotTTLRows;
         case SectionCarPlay: return self.carPlayRows;
         case SectionAutomationBanners: return self.automationBannersRows;
         case SectionCallRecordingSound: return self.callRecordingSoundRows;
@@ -17976,6 +17987,7 @@ static BOOL settings_is_mte_hidden_tool(NSDictionary *row)
 {
     return @[
         @{ @"title": @"Supervision",       @"icon": @"building.2.fill",      @"color": [UIColor systemIndigoColor], @"section": @(SectionSupervision) },
+        @{ @"title": @"Hotspot TTL",       @"icon": @"personalhotspot",      @"color": [UIColor systemTealColor],   @"section": @(SectionHotspotTTL) },
         @{ @"title": @"CarPlay without Siri", @"icon": @"car.fill",           @"color": [UIColor systemGreenColor],  @"section": @(SectionCarPlay) },
         // Process Viewer: shipped in 1.7.0 after the rounds 23–42 stability work
         // (launchd-hijack ABBA avoidance, tro-dance helper liveness, safe-detach
@@ -18221,6 +18233,13 @@ static BOOL settings_is_mte_hidden_tool(NSDictionary *row)
                @"Settings) and persist across reboots. Deactivate puts the previous values back; a device supervised by a "
                @"real organization is left alone. Uses saved kernel access; a full exploit run is only "
                @"offered when there is none.";
+    }
+    if (s == SectionHotspotTTL) {
+        return @"Changes the kernel's default IPv4 TTL (ip_defttl, net.inet.ip.ttl) from 64 to 63. "
+               @"TTL 63 makes the phone's own traffic match traffic forwarded from a tethered device; it does not "
+               @"remove carrier throttling. Needs kernel access (Run Terminus) and resets to 64 on reboot. "
+               @"iPhone15,2 on iOS 27.2 (24B119) only: the write is refused unless the current value reads back "
+               @"as a plausible TTL.";
     }
     if (s == SectionAutomationBanners) {
         return @"Bluetooth, Wi-Fi, Location, Email and Message automations always show \"Running your automation\", "
@@ -22004,6 +22023,54 @@ void cyanide_present_contact(UIViewController *host)
     }];
 }
 
+// Hotspot TTL page: Set to 63 / Restore to 64 write ip_defttl right away
+// (kernel R/W only); Read shows the current default IPv4 TTL.
+- (void)runHotspotTTLAction:(NSString *)action
+{
+    if (!settings_device_supported()) return;
+    BOOL read  = [action isEqualToString:@"hotspotttl-read"];
+    BOOL set63 = [action isEqualToString:@"hotspotttl-63"];
+    BOOL set64 = [action isEqualToString:@"hotspotttl-64"];
+    if (!read && !set63 && !set64) return;
+    __weak typeof(self) weakSelf = self;
+    settings_ensure_explicit_krw_async(self, @"Hotspot TTL", ^(BOOL ready) {
+        if (ready) [weakSelf performHotspotTTLAction:action];
+    });
+}
+
+- (void)performHotspotTTLAction:(NSString *)action
+{
+    if (!settings_device_supported()) return;
+    BOOL read  = [action isEqualToString:@"hotspotttl-read"];
+    BOOL set63 = [action isEqualToString:@"hotspotttl-63"];
+    if (!read && !set63 && ![action isEqualToString:@"hotspotttl-64"]) return;
+    [self presentActivityLogWithCompletion:^{
+        log_user("[HOTSPOTTTL] %s…\n", read ? "Reading default IPv4 TTL"
+                                           : (set63 ? "Setting default IPv4 TTL to 63"
+                                                    : "Restoring default IPv4 TTL to 64"));
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            int current = hotspot_ttl_current();
+            BOOL ok = NO;
+            NSString *message = nil;
+            if (current < 0) {
+                message = @"Could not read ip_defttl — kernel access isn't active or the value was implausible. Nothing was changed.";
+            } else if (read) {
+                ok = YES;
+                message = [NSString stringWithFormat:@"Default IPv4 TTL is currently %d.", current];
+            } else {
+                int wanted = set63 ? 63 : 64;
+                if (hotspot_ttl_set(wanted)) {
+                    ok = YES;
+                    message = [NSString stringWithFormat:@"Default IPv4 TTL set to %d (was %d). It stays until reboot; Restore to 64 brings it back.", wanted, current];
+                } else {
+                    message = @"The TTL could not be changed. Check the log.";
+                }
+            }
+            settings_post_actions_complete_async(ok, message);
+        });
+    }];
+}
+
 // Activate / Deactivate on Gravity Lite's page: started or stopped right away
 // in SpringBoard, not through the Apply queue. Uses live or parked kernel
 // access; a full exploit run only after the user agreed to it.
@@ -22856,6 +22923,13 @@ void cyanide_present_contact(UIViewController *host)
         NSArray<NSDictionary *> *rows = [self rowsForSection:SectionSupervision];
         if (indexPath.row < (NSInteger)rows.count)
             [self runSupervisionAction:rows[indexPath.row][@"action"]];
+        return;
+    }
+
+    if (indexPath.section == SectionHotspotTTL) {
+        NSArray<NSDictionary *> *rows = [self rowsForSection:SectionHotspotTTL];
+        if (indexPath.row < (NSInteger)rows.count)
+            [self runHotspotTTLAction:rows[indexPath.row][@"action"]];
         return;
     }
 
